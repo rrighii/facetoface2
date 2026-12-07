@@ -1124,7 +1124,9 @@
       currentAnswersP2: {},
       roundHistory: [],    // array of { round, letter, p1Eval, p2Eval, p1RoundPts, p2RoundPts, p1TimeLeft, p2TimeLeft, endedBy }
       livePeerRoundPayload: null,
-      waitingForPeer: false
+      waitingForPeer: false,
+      onlineStatus: 'idle', // idle | connecting | ready | connected | fallback
+      onlineError: ''
     };
 
     // Load saved player profile safely
@@ -1143,50 +1145,151 @@
       } catch (e) {}
     }
 
-    // BroadcastChannel for live 2-tab multiplayer on same browser
+    // Hybrid Online Sync: Public HTTPS Relay (ntfy.sh via fetch polling) + BroadcastChannel (same browser)
+    const ONLINE_RELAY_BASE = 'https://ntfy.sh/stopnow_br_v2_';
     let roomChannel = null;
+    let onlinePollTimer = null;
+    let onlineTopic = '';
+    let onlineSince = 0;
+    let onlinePollInFlight = false;
+    const seenMsgIds = new Set();
     const clientId = 'c_' + Math.random().toString(36).slice(2, 9);
+
+    function sanitizeTopicCode(code) {
+      return (code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    }
 
     function closeRoomChannel() {
       if (roomChannel) {
         try { roomChannel.close(); } catch (e) {}
         roomChannel = null;
       }
+      if (onlinePollTimer) {
+        clearInterval(onlinePollTimer);
+        onlinePollTimer = null;
+      }
+      onlineTopic = '';
+      onlinePollInFlight = false;
       state.peerConnected = false;
+      state.onlineStatus = 'idle';
+      state.onlineError = '';
+    }
+
+    async function pollOnlineRoom() {
+      if (!onlineTopic || onlinePollInFlight) return;
+      onlinePollInFlight = true;
+      try {
+        const sinceParam = onlineSince ? String(onlineSince) : '2m';
+        const res = await fetch(`https://ntfy.sh/stopnow_br_v2_${onlineTopic}/json?poll=1&since=${sinceParam}`, {
+          method: 'GET',
+          cache: 'no-store'
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        if (state.onlineStatus === 'connecting' || state.onlineStatus === 'fallback') {
+          state.onlineStatus = state.peerConnected ? 'connected' : 'ready';
+          state.onlineError = '';
+          if (state.screen === 'lobby') render();
+        }
+        const text = await res.text();
+        if (text && text.trim()) {
+          const lines = text.trim().split('\n');
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+              const env = JSON.parse(line);
+              if (env.time && env.time >= onlineSince) {
+                onlineSince = env.time;
+              }
+              if (env.event === 'message' && env.message) {
+                const msg = JSON.parse(env.message);
+                processIncomingPeerMessage(msg);
+              }
+            } catch (e) {}
+          }
+        }
+      } catch (err) {
+        if (state.onlineStatus !== 'fallback' && !state.peerConnected) {
+          state.onlineStatus = 'fallback';
+          state.onlineError = 'Conexão direta indisponível nesta rede. Use "Passa e Joga" ou o Código de Resultado no final.';
+          if (state.screen === 'lobby') render();
+        }
+      } finally {
+        onlinePollInFlight = false;
+      }
+    }
+
+    function processIncomingPeerMessage(msg) {
+      if (!msg || msg.sender === clientId) return;
+      if (msg.msgId) {
+        if (seenMsgIds.has(msg.msgId)) return;
+        seenMsgIds.add(msg.msgId);
+        if (seenMsgIds.size > 400) {
+          const first = seenMsgIds.values().next().value;
+          seenMsgIds.delete(first);
+        }
+      }
+      handlePeerMessage(msg);
     }
 
     function openRoomChannel(code) {
       closeRoomChannel();
-      if (typeof BroadcastChannel === 'undefined') return;
-      try {
-        roomChannel = new BroadcastChannel('stopnow_room_' + code.toUpperCase());
-        roomChannel.onmessage = (ev) => {
-          const msg = ev.data;
-          if (!msg || msg.sender === clientId) return;
-          handlePeerMessage(msg);
-        };
-        sendPeerMessage({
-          type: 'HELLO',
-          name: state.player1.name,
-          avatar: state.player1.avatar,
-          isHost: state.isHost
-        });
-      } catch (e) {}
+      const cleanCode = sanitizeTopicCode(code);
+      if (!cleanCode) return;
+
+      onlineTopic = cleanCode;
+      onlineSince = Math.floor(Date.now() / 1000) - 90;
+      state.onlineStatus = 'connecting';
+      state.onlineError = '';
+
+      // 1. Same-browser BroadcastChannel (instant between 2 tabs)
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          roomChannel = new BroadcastChannel('stopnow_room_' + cleanCode);
+          roomChannel.onmessage = (ev) => processIncomingPeerMessage(ev.data);
+        } catch (e) {}
+      }
+
+      // 2. Internet HTTPS relay polling (connects two different phones/PCs)
+      pollOnlineRoom();
+      onlinePollTimer = setInterval(pollOnlineRoom, 1600);
+
+      // Announce presence right away
+      sendPeerMessage({
+        type: 'HELLO',
+        name: state.player1.name,
+        avatar: state.player1.avatar,
+        isHost: state.isHost
+      });
     }
 
     function sendPeerMessage(payload) {
-      if (!roomChannel) return;
-      try {
-        roomChannel.postMessage({ ...payload, sender: clientId });
-      } catch (e) {}
+      const envelope = {
+        ...payload,
+        sender: clientId,
+        msgId: clientId + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6)
+      };
+      seenMsgIds.add(envelope.msgId);
+
+      if (roomChannel) {
+        try { roomChannel.postMessage(envelope); } catch (e) {}
+      }
+      if (onlineTopic) {
+        fetch(`https://ntfy.sh/stopnow_br_v2_${onlineTopic}`, {
+          method: 'POST',
+          body: JSON.stringify(envelope)
+        }).catch(() => {});
+      }
     }
 
     function handlePeerMessage(msg) {
       if (msg.type === 'HELLO') {
+        const wasConnected = state.peerConnected;
         state.peerConnected = true;
+        state.onlineStatus = 'connected';
         state.player2.name = msg.name || 'Amigo';
         state.player2.avatar = msg.avatar || '🦊';
-        if (state.mode === 'live2tab') {
+        if (state.mode === 'live2tab' && !wasConnected) {
+          SoundFX.scoreGood();
           showToast(`${state.player2.avatar} ${state.player2.name} entrou na sala!`, 'success');
         }
         sendPeerMessage({
@@ -1196,11 +1299,16 @@
         });
         if (state.screen === 'lobby') render();
       } else if (msg.type === 'HELLO_ACK') {
+        const wasConnected = state.peerConnected;
         state.peerConnected = true;
+        state.onlineStatus = 'connected';
         state.player2.name = msg.name || 'Amigo';
         state.player2.avatar = msg.avatar || '🦊';
         if (state.screen === 'lobby') {
-          showToast(`Conectado à sala com ${state.player2.name}!`, 'success');
+          if (!wasConnected) {
+            SoundFX.scoreGood();
+            showToast(`Conectado online com ${state.player2.name}!`, 'success');
+          }
           render();
         }
       } else if (msg.type === 'START_MATCH') {
@@ -1453,7 +1561,7 @@
               </div>
               <div>
                 <div class="font-display text-2xl font-bold text-white leading-tight">Criar Sala</div>
-                <div class="text-xs sm:text-sm text-rose-100 mt-0.5">Jogue com um amigo (Passa e Joga ou 2 Abas)</div>
+                <div class="text-xs sm:text-sm text-rose-100 mt-0.5">Jogue online com um amigo ou no mesmo aparelho</div>
               </div>
             </button>
 
@@ -1524,7 +1632,7 @@
         SoundFX.click();
         state.roomCode = generateRoomCode();
         state.isHost = true;
-        state.mode = 'local2p';
+        state.mode = 'live2tab';
         state.player2.name = 'Amigo';
         state.player2.avatar = '🦊';
         openRoomChannel(state.roomCode);
@@ -1555,8 +1663,8 @@
     // -------------------------------------------------------------------------
     function renderLobby(root) {
       const modeTabs = [
-        { id: 'local2p', label: 'Amigo (Mesmo Aparelho)', icon: 'users', desc: 'Passa e Joga: cada um faz sua rodada sem ver a do outro.' },
-        { id: 'live2tab', label: 'Amigo (2 Abas / Código)', icon: 'wifi', desc: 'Abra em outra aba ou envie o código para sincronizar os 7 temas e 10 letras.' },
+        { id: 'live2tab', label: 'Amigo Online (Sala)', icon: 'wifi', desc: 'Conecte em tempo real com seu amigo pelo código da sala em qualquer aparelho.' },
+        { id: 'local2p', label: 'Mesmo Aparelho', icon: 'users', desc: 'Passa e Joga: 2 jogadores no mesmo celular ou PC, um por vez.' },
         { id: 'bot', label: 'Contra Bot STOP', icon: 'bot', desc: 'Jogue imediatamente contra o adversário inteligente.' },
         { id: 'solo', label: 'Solo (Treino)', icon: 'user', desc: 'Jogue sozinho focado em bater seu recorde de pontuação.' }
       ];
@@ -1632,18 +1740,31 @@
                   </div>
                 </div>
               ` : state.mode === 'live2tab' ? `
-                <div class="p-4 rounded-2xl bg-white/10 border border-white/15 flex items-center justify-between gap-3">
-                  <div class="flex items-center gap-3 min-w-0">
-                    <div class="w-12 h-12 rounded-xl bg-gradient-to-br from-cyan-400 to-indigo-600 flex items-center justify-center text-2xl shrink-0">${state.peerConnected ? state.player2.avatar : '⏳'}</div>
-                    <div class="min-w-0">
-                      <div class="text-[11px] font-bold uppercase text-cyan-300">Amigo na Sala</div>
-                      <div class="font-bold text-white truncate">${state.peerConnected ? escapeHtml(state.player2.name) : 'Aguardando amigo...'}</div>
-                      <div class="text-[11px] text-indigo-200">${state.peerConnected ? 'Conectado em tempo real!' : 'Abra outra aba e digite ' + state.roomCode}</div>
+                <div class="p-4 rounded-2xl bg-white/10 border ${state.peerConnected ? 'border-emerald-400/60 bg-emerald-500/10' : 'border-white/15'} flex flex-col gap-2.5">
+                  <div class="flex items-center justify-between gap-3">
+                    <div class="flex items-center gap-3 min-w-0">
+                      <div class="w-12 h-12 rounded-xl bg-gradient-to-br ${state.peerConnected ? 'from-emerald-400 to-teal-600' : 'from-cyan-400 to-indigo-600'} flex items-center justify-center text-2xl shrink-0">${state.peerConnected ? state.player2.avatar : (state.onlineStatus === 'fallback' ? '📨' : '🌐')}</div>
+                      <div class="min-w-0">
+                        <div class="text-[11px] font-bold uppercase ${state.peerConnected ? 'text-emerald-300' : 'text-cyan-300'}">Amigo Online na Sala</div>
+                        <div class="font-bold text-white truncate">${state.peerConnected ? escapeHtml(state.player2.name) : (state.onlineStatus === 'connecting' ? 'Conectando sala online...' : (state.onlineStatus === 'fallback' ? 'Modo Código de Desafio' : 'Aguardando amigo entrar...'))}</div>
+                        <div class="text-[11px] text-indigo-200 leading-snug">${state.peerConnected ? 'Conectado em tempo real! Pronto para começar.' : (state.onlineStatus === 'fallback' ? 'Você já pode começar e enviar o Código de Resultado no final.' : 'Peça para seu amigo abrir o jogo, clicar em "Entrar na Sala" e digitar ' + state.roomCode + '.')}</div>
+                      </div>
                     </div>
+                    <span class="px-2.5 py-1 rounded-full ${state.peerConnected ? 'bg-emerald-500/25 text-emerald-300' : (state.onlineStatus === 'ready' ? 'bg-cyan-400/20 text-cyan-200' : 'bg-amber-400/20 text-amber-300')} text-xs font-bold shrink-0">
+                      ${state.peerConnected ? '● Online' : (state.onlineStatus === 'ready' ? 'Sala Ativa' : (state.onlineStatus === 'connecting' ? '...' : 'Desafio'))}
+                    </span>
                   </div>
-                  <span class="px-2.5 py-1 rounded-full ${state.peerConnected ? 'bg-emerald-500/25 text-emerald-300' : 'bg-amber-400/20 text-amber-300'} text-xs font-bold shrink-0">
-                    ${state.peerConnected ? 'Online' : 'Livre'}
-                  </span>
+                  ${!state.peerConnected ? `
+                    <div class="flex flex-wrap items-center gap-2 pt-1 border-t border-white/10">
+                      <button id="btn-copy-invite" type="button" class="px-3 py-1.5 rounded-xl bg-cyan-500/25 hover:bg-cyan-500/35 border border-cyan-400/40 text-cyan-200 text-xs font-bold flex items-center gap-1.5 transition">
+                        <i data-lucide="send" class="w-3.5 h-3.5"></i> Copiar Convite
+                      </button>
+                      <button id="btn-ping-room" type="button" class="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1.5 transition">
+                        <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Atualizar Conexão
+                      </button>
+                      <span class="text-[11px] text-indigo-300 ml-auto">Você também pode iniciar agora sem esperar!</span>
+                    </div>
+                  ` : ''}
                 </div>
               ` : `
                 <div class="p-4 rounded-2xl bg-white/10 border border-white/15 flex items-center justify-between gap-3">
@@ -1761,6 +1882,29 @@
           render();
         });
       });
+
+      const btnInvite = document.getElementById('btn-copy-invite');
+      if (btnInvite) {
+        btnInvite.addEventListener('click', () => {
+          SoundFX.click();
+          copyText(`🎮 Vem jogar STOP NOW comigo! Abra o jogo, clique em "Entrar na Sala" e digite o código: ${state.roomCode}`);
+        });
+      }
+
+      const btnPing = document.getElementById('btn-ping-room');
+      if (btnPing) {
+        btnPing.addEventListener('click', () => {
+          SoundFX.click();
+          sendPeerMessage({
+            type: 'HELLO',
+            name: state.player1.name,
+            avatar: state.player1.avatar,
+            isHost: state.isHost
+          });
+          pollOnlineRoom();
+          showToast('Sinal enviado para a sala ' + state.roomCode + '!', 'info');
+        });
+      }
 
       document.getElementById('btn-start-match').addEventListener('click', () => {
         SoundFX.click();
@@ -2204,13 +2348,14 @@
           finalizeLive2TabRound();
         } else {
           state.waitingForPeer = true;
-          // Fallback timeout in case peer tab closed
+          showToast(`Sincronizando respostas com ${state.player2.name}...`, 'info');
+          // Fallback timeout in case peer disconnected
           setTimeout(() => {
             if (state.waitingForPeer) {
               state.waitingForPeer = false;
               scoreAndCommitRound(answers, timeLeft, {}, 0, reason);
             }
-          }, 2500);
+          }, 5500);
         }
         return;
       }
@@ -2498,6 +2643,26 @@
             </table>
           </div>
 
+          <!-- Async Friend Score Comparator -->
+          <div class="glass-card rounded-3xl p-5 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 class="font-display text-lg font-bold text-white flex items-center gap-2">
+                  <i data-lucide="swords" class="w-5 h-5 text-amber-400"></i>
+                  Desafiar / Comparar com Amigo (Código de Resultado)
+                </h3>
+                <p class="text-xs text-indigo-200">Se vocês jogaram em horários diferentes com o código <strong>${state.roomCode}</strong>, copie seu código abaixo ou cole o do seu amigo para comparar rodada a rodada!</p>
+              </div>
+              <button id="btn-copy-result-code" type="button" class="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-indigo-950 font-bold text-xs flex items-center gap-1.5 transition">
+                <i data-lucide="copy" class="w-3.5 h-3.5"></i> Copiar Meu Código
+              </button>
+            </div>
+            <div class="flex flex-col sm:flex-row gap-2">
+              <input id="input-friend-result-code" type="text" placeholder="Cole aqui o código de resultado do seu amigo (SN1:...)..." class="flex-1 px-3.5 py-2.5 rounded-xl bg-white/10 border border-white/20 focus:border-cyan-400 focus:outline-none text-white text-xs sm:text-sm font-mono placeholder:text-indigo-300/50" />
+              <button id="btn-compare-friend-code" type="button" class="px-5 py-2.5 rounded-xl btn-3d btn-cyan font-display font-bold text-sm shrink-0">Comparar Placar</button>
+            </div>
+          </div>
+
           <!-- Action Buttons -->
           <div class="flex flex-wrap justify-center gap-3">
             <button id="btn-share-score" type="button" class="px-6 py-3.5 rounded-2xl btn-3d btn-violet font-display font-bold text-lg flex items-center gap-2">
@@ -2512,6 +2677,44 @@
           </div>
         </section>
       `;
+
+      const myResultPayload = {
+        r: state.roomCode,
+        n: p1.name,
+        a: p1.avatar,
+        s: p1.score,
+        h: state.roundHistory.map(x => x.p1RoundPts)
+      };
+      const myResultCode = 'SN1:' + btoa(unescape(encodeURIComponent(JSON.stringify(myResultPayload))));
+
+      document.getElementById('btn-copy-result-code').addEventListener('click', () => {
+        SoundFX.click();
+        copyText(myResultCode);
+      });
+
+      document.getElementById('btn-compare-friend-code').addEventListener('click', () => {
+        const rawCode = (document.getElementById('input-friend-result-code').value || '').trim();
+        if (!rawCode.startsWith('SN1:')) {
+          showToast('Cole um código de resultado válido (começa com SN1:).', 'warn');
+          return;
+        }
+        try {
+          const parsed = JSON.parse(decodeURIComponent(escape(atob(rawCode.slice(4)))));
+          if (!parsed || !Array.isArray(parsed.h)) throw new Error('invalid');
+          state.player2.name = parsed.n || 'Amigo';
+          state.player2.avatar = parsed.a || '🦊';
+          state.player2.score = Number(parsed.s) || 0;
+          state.roundHistory.forEach((rec, i) => {
+            rec.p2Eval = rec.p2Eval || {};
+            rec.p2RoundPts = Number(parsed.h[i]) || 0;
+          });
+          SoundFX.victory();
+          showToast(`Placar de ${state.player2.name} carregado!`, 'success');
+          render();
+        } catch (e) {
+          showToast('Código de resultado inválido ou incompleto.', 'error');
+        }
+      });
 
       document.getElementById('btn-share-score').addEventListener('click', () => {
         SoundFX.click();
